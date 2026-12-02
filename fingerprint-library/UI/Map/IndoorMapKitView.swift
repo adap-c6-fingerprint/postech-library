@@ -1,4 +1,5 @@
 import MapKit
+import os
 import SwiftUI
 import Clarity
 
@@ -14,24 +15,16 @@ struct IndoorMapKitView: UIViewRepresentable {
 
     let map: IndoorMap
     let floor: IndoorMapFloor
-    let selectedFeatureID: IndoorMapElement.ID?
     let position: IndoorPosition?
     let showsUserLocation: Bool
-    let isPlacingOrigin: Bool
     let cameraRequest: IndoorMapCameraRequest?
-    let onSelect: (IndoorMapElement.ID?) -> Void
-    let onPlaceOrigin: (IndoorMapCoordinate) -> Void
-    var shelves: [ShelfDestination] = []
-    var selectedShelfKey: ShelfKey?
-    var onSelectShelf: (ShelfKey?) -> Void = { _ in }
     var route: IndoorRoute?
-    var groupTransitionNodes: [RouteNode] = []
+    var entranceApproach: LibraryEntranceApproach?
     var viewportInsets: UIEdgeInsets = .zero
     var shelfLabels: [IndoorShelfLabel] = []
     var highlightedFeatureIDs: Set<IndoorMapElement.ID> = []
     var routeTurnArrows: [RouteTurnArrow] = []
     var navigationAppearance = false
-    var navigationBearingRadians: Double?
     var navigationDestination: BookNavigationMapDestination?
     var onUserCameraInteraction: () -> Void = {}
     var onCenterChanged: ((IndoorMapCoordinate, Bool) -> Void)?
@@ -40,15 +33,23 @@ struct IndoorMapKitView: UIViewRepresentable {
     var onSelectFavoriteMarker: (HomeMapMarker) -> Void = { _ in }
     var detailShelfLabels: [IndoorShelfLabel] = []
 
+    var visibleEntranceApproach: LibraryEntranceApproach? {
+        entranceApproach?.entrance.floorOrdinal == floor.ordinal ? entranceApproach : nil
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> IndoorMapSurface {
+        let signpostState = MapPerformanceSignpost.signposter.beginInterval("MapViewCreate", "\(String(describing: appearance), privacy: .public)")
+        defer { MapPerformanceSignpost.signposter.endInterval("MapViewCreate", signpostState) }
         let view = context.coordinator.makeMapView()
         ClaritySDK.unmaskView(view)
         return view
     }
 
     func updateUIView(_ view: IndoorMapSurface, context: Context) {
+        let signpostState = MapPerformanceSignpost.signposter.beginInterval("MapUpdate", "\(String(describing: appearance), privacy: .public)")
+        defer { MapPerformanceSignpost.signposter.endInterval("MapUpdate", signpostState) }
         context.coordinator.update(parent: self, in: view)
     }
 
@@ -60,19 +61,21 @@ struct IndoorMapKitView: UIViewRepresentable {
         coordinator.detachMapView()
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: IndoorMapKitView
         weak var mapView: MKMapView?
         var renderedMap: IndoorMap?
         var renderedFloorID: UUID?
-        var selectedID: IndoorMapElement.ID?
         private var highlightedIDs: Set<IndoorMapElement.ID> = []
         private var renderedAppearance: Appearance = .standard
         var lastCameraRequest: IndoorMapCameraRequest?
         private(set) var pendingCameraRequest: IndoorMapCameraRequest?
         private var isApplyingCamera = false
         private var isMakingMapView = false
-        private var overlayFeatures: [ObjectIdentifier: IndoorMapElement] = [:]
+        private var overlayStyles: [ObjectIdentifier: IndoorOverlayStyle] = [:]
+        private var highlightOverlays: [any MKOverlay] = []
+        /// 기본 도형에서 빼고 강조 도형으로만 그린 요소. 반투명 강조가 기본 도형 위에 겹쳐 색이 달라지지 않게 한다.
+        private var baseExcludedIDs: Set<IndoorMapElement.ID> = []
         private var pendingOverlayRedrawIDs = Set<ObjectIdentifier>()
         private var readyOverlayRenderers: [ObjectIdentifier: MKOverlayRenderer] = [:]
         private var overlayRedrawTask: Task<Void, Never>?
@@ -81,12 +84,12 @@ struct IndoorMapKitView: UIViewRepresentable {
         private var renderedPosition: IndoorPosition?
         private var renderedPositionAppearance: Appearance?
         private var renderedPositionNavigationAppearance = false
-        private var renderedShelves: [ShelfDestination] = []
         private let shelfLabelController = IndoorShelfLabelController()
         private var renderedDetailShelfLabels: [IndoorShelfLabel] = []
         private let homeAnnotations = HomeMapAnnotationController()
         private var renderedRoute: IndoorRoute?
-        private var renderedGroupTransitionNodes: [RouteNode] = []
+        private var renderedEntranceApproach: LibraryEntranceApproach?
+        private var entranceApproachOverlay: MKPolyline?
         private var renderedTurnArrows: [RouteTurnArrow] = []
         private var renderedNavigationAppearance = false
         private var renderedNavigationDestination: BookNavigationMapDestination?
@@ -95,7 +98,6 @@ struct IndoorMapKitView: UIViewRepresentable {
         private var routeFloorID: UUID?
         private var routeOverlays: [any MKOverlay] = []
         private var routeOverlayIDs = Set<ObjectIdentifier>()
-        private var groupTransitionAnnotations: [MKPointAnnotation] = []
         private var routeTransitionAnnotations: [IndoorRouteTransitionAnnotation] = []
 
         init(parent: IndoorMapKitView) { self.parent = parent }
@@ -116,15 +118,6 @@ struct IndoorMapKitView: UIViewRepresentable {
             view.showsScale = false
             view.setCameraZoomRange(MKMapView.CameraZoomRange(minCenterCoordinateDistance: 5, maxCenterCoordinateDistance: 5_000), animated: false)
             view.accessibilityIdentifier = "indoor-map"
-            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-            tap.cancelsTouchesInView = false
-            tap.delegate = self
-            view.addGestureRecognizer(tap)
-            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
-            longPress.minimumPressDuration = 0.6
-            longPress.cancelsTouchesInView = false
-            longPress.delegate = self
-            view.addGestureRecognizer(longPress)
             view.onLayout = { [weak self] view in
                 self?.applyPendingCamera(in: view)
                 self?.layoutShelfLabels(in: view)
@@ -145,36 +138,34 @@ struct IndoorMapKitView: UIViewRepresentable {
             view.overrideUserInterfaceStyle = .dark
             view.showsUserLocation = parent.showsUserLocation && !parent.appearance.usesHomeStyle
             updatePosition(in: view)
-            updatePositionMarkerBearing(in: view)
-            updateShelves(in: view)
-            homeAnnotations.update(parent.appearance.usesHomeStyle
+            updatePositionMarkerBearing(in: view, animated: true)
+            homeAnnotations.update(parent.appearance.usesHomeStyle || parent.navigationAppearance
                 ? parent.homeMarkers.filter { $0.floorID == parent.floor.id } : [], in: view)
             updateShelfLabels(in: view)
             updateDetailShelfBadges(in: view)
-            updateRoute(in: view)
-            if selectedID != parent.selectedFeatureID || highlightedIDs != parent.highlightedFeatureIDs {
-                selectedID = parent.selectedFeatureID
+            if highlightedIDs != parent.highlightedFeatureIDs {
                 highlightedIDs = parent.highlightedFeatureIDs
-                for overlay in view.overlays {
-                    if let renderer = view.renderer(for: overlay) as? MKOverlayPathRenderer {
-                        style(renderer, overlay: overlay)
-                    }
+                if baseExcludedIDs.isSubset(of: emphasizedIDs) {
+                    updateHighlightOverlays(in: view)
+                } else {
+                    render(in: view)
                 }
                 layoutShelfLabels(in: view)
             }
+            // 서가 강조 변경이 지도 전체를 다시 그릴 수 있으므로, 경로는 그 뒤에 추가한다.
+            updateRoute(in: view)
+            updateEntranceApproach(in: view)
             pendingCameraRequest = parent.cameraRequest == lastCameraRequest ? nil : parent.cameraRequest
             if pendingCameraRequest != nil { view.setNeedsLayout() }
         }
 
         private func updateRoute(in view: MKMapView) {
             guard renderedRoute != parent.route || routeFloorID != parent.floor.id
-                || renderedGroupTransitionNodes != parent.groupTransitionNodes
                 || renderedTurnArrows != parent.routeTurnArrows
                 || renderedNavigationDestination != parent.navigationDestination else { return }
             view.removeOverlays(routeOverlays)
             view.removeOverlays(turnArrowOverlays)
             view.removeAnnotations(routeTransitionAnnotations)
-            view.removeAnnotations(groupTransitionAnnotations)
             view.removeAnnotations(view.annotations.filter {
                 $0 is BookNavigationDestinationAnnotation || $0 is BookNavigationStartAnnotation
             })
@@ -182,10 +173,8 @@ struct IndoorMapKitView: UIViewRepresentable {
             turnArrowOverlays.removeAll()
             turnArrowOverlayIDs.removeAll()
             routeOverlayIDs.removeAll()
-            groupTransitionAnnotations.removeAll()
             routeTransitionAnnotations.removeAll()
             renderedRoute = parent.route
-            renderedGroupTransitionNodes = parent.groupTransitionNodes
             renderedTurnArrows = parent.routeTurnArrows
             renderedNavigationDestination = parent.navigationDestination
             routeFloorID = parent.floor.id
@@ -199,13 +188,6 @@ struct IndoorMapKitView: UIViewRepresentable {
             }
             if parent.navigationAppearance, route.start.floorID == parent.floor.id {
                 view.addAnnotation(BookNavigationStartAnnotation(coordinate: route.start.actualCoordinate))
-            }
-            for (index, node) in parent.groupTransitionNodes.enumerated() where node.floorID == parent.floor.id {
-                let annotation = MKPointAnnotation()
-                annotation.coordinate = node.coordinate.clCoordinate
-                annotation.title = "\(index + 2)단계 시작 · 그룹 전환"
-                annotation.subtitle = node.id
-                groupTransitionAnnotations.append(annotation)
             }
             for change in route.floorChanges {
                 let from = parent.map.floors.first { $0.id == change.fromFloorID }?.ordinal
@@ -228,27 +210,22 @@ struct IndoorMapKitView: UIViewRepresentable {
             view.addOverlays(routeOverlays, level: .aboveLabels)
             view.addOverlays(turnArrowOverlays, level: .aboveLabels)
             view.addAnnotations(routeTransitionAnnotations)
-            view.addAnnotations(groupTransitionAnnotations)
             if let destination = parent.navigationDestination, destination.floorID == parent.floor.id {
                 view.addAnnotation(BookNavigationDestinationAnnotation(destination))
             }
         }
 
-        private func updateShelves(in view: MKMapView) {
-            let shelves = parent.shelves.filter { $0.floorID == parent.floor.id }
-            if renderedShelves != shelves {
-                view.removeAnnotations(view.annotations.filter { $0 is IndoorShelfAnnotation })
-                renderedShelves = shelves
-                view.addAnnotations(shelves.map { IndoorShelfAnnotation(destination: $0) })
-            }
-            for case let annotation as IndoorShelfAnnotation in view.annotations {
-                (view.view(for: annotation) as? MKMarkerAnnotationView)?.markerTintColor =
-                    annotation.destination.key == parent.selectedShelfKey ? .systemOrange : .systemIndigo
-            }
-            for case let annotation as IndoorShelfAnnotation in view.selectedAnnotations
-                where annotation.destination.key != parent.selectedShelfKey {
-                view.deselectAnnotation(annotation, animated: false)
-            }
+        private func updateEntranceApproach(in view: MKMapView) {
+            let approach = parent.visibleEntranceApproach
+            guard approach?.coordinates != renderedEntranceApproach?.coordinates else { return }
+            if let entranceApproachOverlay { view.removeOverlay(entranceApproachOverlay) }
+            renderedEntranceApproach = approach
+            entranceApproachOverlay = nil
+            guard let approach else { return }
+            let points = approach.coordinates.map(\.clCoordinate)
+            let line = MKPolyline(coordinates: points, count: points.count)
+            entranceApproachOverlay = line
+            view.addOverlay(line, level: .aboveLabels)
         }
 
         private func updateShelfLabels(in view: MKMapView) {
@@ -272,6 +249,8 @@ struct IndoorMapKitView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, didAdd views: [MKAnnotationView]) {
             for view in views where view.annotation is MKUserLocation {
+                view.canShowCallout = false
+                view.isEnabled = false
                 view.zPriority = MapAnnotationPriority.user
                 view.selectedZPriority = MapAnnotationPriority.user
             }
@@ -298,10 +277,12 @@ struct IndoorMapKitView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
-            guard parent.navigationAppearance, !isApplyingCamera,
+            guard !isApplyingCamera,
                   Self.hasActiveGesture(in: mapView) else { return }
-            lastCameraRequest = parent.cameraRequest
-            pendingCameraRequest = nil
+            if parent.navigationAppearance {
+                lastCameraRequest = parent.cameraRequest
+                pendingCameraRequest = nil
+            }
             parent.onUserCameraInteraction()
         }
 
@@ -333,6 +314,7 @@ struct IndoorMapKitView: UIViewRepresentable {
                       self.pendingCameraRequest == nil, !self.isApplyingCamera else { return }
                 let renderers = self.readyOverlayRenderers
                 self.readyOverlayRenderers.removeAll()
+                MapPerformanceSignpost.signposter.emitEvent("OverlayRedraw", "renderers=\(renderers.count, privacy: .public)")
                 for (id, renderer) in renderers where self.pendingOverlayRedrawIDs.remove(id) != nil {
                     renderer.setNeedsDisplay()
                 }
@@ -364,38 +346,85 @@ struct IndoorMapKitView: UIViewRepresentable {
         }
 
         func render(in view: MKMapView) {
+            let signpostState = MapPerformanceSignpost.signposter.beginInterval(
+                "MapRender", "floor=\(self.parent.floor.name, privacy: .public) appearance=\(String(describing: self.parent.appearance), privacy: .public)")
+            defer { MapPerformanceSignpost.signposter.endInterval("MapRender", signpostState, "overlays=\(view.overlays.count, privacy: .public)") }
             cancelOverlayRedraw()
             view.removeOverlays(view.overlays)
+            renderedEntranceApproach = nil
+            entranceApproachOverlay = nil
             view.removeAnnotations(routeTransitionAnnotations)
             routeTransitionAnnotations.removeAll()
             routeOverlays.removeAll()
             routeOverlayIDs.removeAll()
             routeFloorID = nil
             view.removeAnnotations(view.annotations.filter { $0 is FeatureAnnotation })
-            overlayFeatures.removeAll()
+            overlayStyles.removeAll()
+            highlightOverlays.removeAll()
             if renderedMap != parent.map { applyCameraLimits(in: view) }
             renderedMap = parent.map
             renderedFloorID = parent.floor.id
             renderedNavigationAppearance = parent.navigationAppearance
             renderedAppearance = parent.appearance
-            selectedID = parent.selectedFeatureID
-            var overlays = MapKitGeometry.overlays(for: parent.floor.geometry)
+            highlightedIDs = parent.highlightedFeatureIDs
+            baseExcludedIDs = emphasizedIDs
+            var batcher = IndoorOverlayBatcher()
+            batcher.append(parent.floor.geometry, style: baseStyle(for: nil))
             let features = parent.map.features.filter { $0.floorID == parent.floor.id }
-            for kind in [IndoorMapElement.Kind.unit, .section, .fixture, .opening] {
-                for feature in features where feature.kind == kind {
-                    for overlay in MapKitGeometry.overlays(for: feature.geometry) {
-                        overlayFeatures[ObjectIdentifier(overlay)] = feature
-                        overlays.append(overlay)
-                    }
-                }
+            for feature in Self.orderedOverlayFeatures(features) where !baseExcludedIDs.contains(feature.id) {
+                batcher.append(feature.geometry, style: baseStyle(for: feature))
             }
+            let overlays = register(batcher.finish())
             pendingOverlayRedrawIDs = Set(overlays.map { ObjectIdentifier($0) })
             view.addOverlays(overlays, level: .aboveRoads)
+            updateHighlightOverlays(in: view)
             view.addAnnotations(features.compactMap { feature in
-                guard !parent.appearance.usesHomeStyle, feature.kind == .amenity,
+                guard !parent.appearance.usesHomeStyle, !parent.navigationAppearance, feature.kind == .amenity,
                       case .point(let coordinate) = feature.geometry else { return nil }
                 return FeatureAnnotation(feature: feature, coordinate: coordinate.clCoordinate)
             })
+        }
+
+        private static let overlayKinds: [IndoorMapElement.Kind] = [.unit, .section, .fixture, .opening]
+
+        /// 기존과 같은 그리기 순서(unit → section → fixture → opening, 같은 종류 안에서는 원래 순서)를 만든다.
+        private static func orderedOverlayFeatures(_ features: [IndoorMapElement]) -> [IndoorMapElement] {
+            overlayKinds.flatMap { kind in features.filter { $0.kind == kind } }
+        }
+
+        /// 강조로 기본과 다르게 그려야 하는 요소.
+        private var emphasizedIDs: Set<IndoorMapElement.ID> { highlightedIDs }
+
+        private func register(_ batches: [(overlay: any MKOverlay, style: IndoorOverlayStyle)]) -> [any MKOverlay] {
+            for batch in batches { overlayStyles[ObjectIdentifier(batch.overlay)] = batch.style }
+            return batches.map(\.overlay)
+        }
+
+        /// 강조·선택된 도형만 기본 도형 위에 따로 그린다. 강조가 바뀌어도 층 전체 도형을 다시 칠하지 않는다.
+        private func updateHighlightOverlays(in view: MKMapView) {
+            if !highlightOverlays.isEmpty {
+                view.removeOverlays(highlightOverlays)
+                for overlay in highlightOverlays {
+                    let id = ObjectIdentifier(overlay)
+                    overlayStyles[id] = nil
+                    pendingOverlayRedrawIDs.remove(id)
+                    readyOverlayRenderers[id] = nil
+                }
+                highlightOverlays.removeAll()
+            }
+            let emphasized = emphasizedIDs
+            guard !emphasized.isEmpty else { return }
+            var batcher = IndoorOverlayBatcher()
+            let features = parent.map.features.filter { $0.floorID == parent.floor.id && emphasized.contains($0.id) }
+            for feature in Self.orderedOverlayFeatures(features) {
+                let emphasizedStyle = style(for: feature)
+                guard baseExcludedIDs.contains(feature.id) || emphasizedStyle != baseStyle(for: feature) else { continue }
+                batcher.append(feature.geometry, style: emphasizedStyle)
+            }
+            highlightOverlays = register(batcher.finish())
+            guard !highlightOverlays.isEmpty else { return }
+            pendingOverlayRedrawIDs.formUnion(highlightOverlays.map { ObjectIdentifier($0) })
+            view.addOverlays(highlightOverlays, level: .aboveRoads)
         }
 
         private func applyCameraLimits(in view: MKMapView) {
@@ -417,8 +446,10 @@ struct IndoorMapKitView: UIViewRepresentable {
 
         func updatePosition(in view: MKMapView) {
             let visible = parent.position.flatMap { position -> IndoorPosition? in
-                guard (position.source != .sensor || parent.navigationAppearance || parent.appearance.usesHomeStyle),
+                let isApproachingEntrance = parent.visibleEntranceApproach?.position == position
+                guard (position.source != .sensor || parent.navigationAppearance || parent.appearance.usesHomeStyle || isApproachingEntrance),
                       position.floorOrdinal == parent.floor.ordinal
+                        || isApproachingEntrance
                         || (parent.appearance == .home && position.source == .sensor && position.floorOrdinal == nil)
                 else { return nil }
                 return position
@@ -438,24 +469,18 @@ struct IndoorMapKitView: UIViewRepresentable {
             if let annotation = positionAnnotation { view.addAnnotation(annotation) }
         }
 
-        private func updatePositionMarkerBearing(in map: MKMapView) {
+        private func updatePositionMarkerBearing(in map: MKMapView, animated: Bool = false) {
             guard let annotation = positionAnnotation,
                   let view = map.view(for: annotation) as? MapUserLocationAnnotationView else { return }
-            configurePositionBearing(view, position: annotation.position, in: map)
+            configurePositionBearing(view, position: annotation.position, in: map, animated: animated)
         }
+        // 기기 방향이 바뀐 갱신(update)만 애니메이션한다. 지도 회전 콜백은 지도와 어긋나지 않게 즉시 맞춘다.
 
         private func configurePositionBearing(_ view: MapUserLocationAnnotationView,
-                                              position: IndoorPosition, in map: MKMapView) {
-            let headingDegrees: Double?
-            if parent.navigationAppearance {
-                headingDegrees = parent.navigationBearingRadians.map {
-                    let degrees = ($0 * 180 / .pi).truncatingRemainder(dividingBy: 360)
-                    return degrees < 0 ? degrees + 360 : degrees
-                }
-            } else {
-                headingDegrees = position.headingDegrees
-            }
-            view.configure(headingDegrees: headingDegrees, mapHeading: map.camera.heading)
+                                              position: IndoorPosition, in map: MKMapView,
+                                              animated: Bool = false) {
+            view.configure(headingDegrees: position.headingDegrees, mapHeading: map.camera.heading,
+                           animated: animated)
         }
 
         private var floorFitPadding: UIEdgeInsets {
@@ -506,6 +531,7 @@ struct IndoorMapKitView: UIViewRepresentable {
 
         @discardableResult
         func moveCamera(_ request: IndoorMapCameraRequest, in view: MKMapView, animated: Bool = true) -> Bool {
+            MapPerformanceSignpost.signposter.emitEvent("CameraMove", "id=\(request.id, privacy: .public) target=\(String(String(describing: request.target).prefix(40)), privacy: .public)")
             switch request.target {
             case .navigation(let focus):
                 guard focus.floorID == parent.floor.id, !focus.coordinates.isEmpty,
@@ -550,6 +576,9 @@ struct IndoorMapKitView: UIViewRepresentable {
                 if route.start.floorID == parent.floor.id {
                     rect = rect.union(MapKitGeometry.mapRect(for: .point(route.start.actualCoordinate)))
                 }
+                if let approach = parent.visibleEntranceApproach {
+                    rect = rect.union(MapKitGeometry.mapRect(for: .lineString(approach.coordinates)))
+                }
                 guard !rect.isNull else { return false }
                 let padding = UIEdgeInsets(top: 32 + parent.viewportInsets.top, left: 32 + parent.viewportInsets.left,
                                            bottom: 32 + parent.viewportInsets.bottom, right: 32 + parent.viewportInsets.right)
@@ -588,8 +617,11 @@ struct IndoorMapKitView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, rendererFor overlay: any MKOverlay) -> MKOverlayRenderer {
             let renderer: MKOverlayPathRenderer
             if let polygon = overlay as? MKPolygon { renderer = MKPolygonRenderer(polygon: polygon) }
+            else if let polygons = overlay as? MKMultiPolygon { renderer = MKMultiPolygonRenderer(multiPolygon: polygons) }
+            else if let lines = overlay as? MKMultiPolyline { renderer = MKMultiPolylineRenderer(multiPolyline: lines) }
             else if let line = overlay as? MKPolyline {
-                if parent.navigationAppearance, routeOverlayIDs.contains(ObjectIdentifier(overlay)) {
+                if isEntranceApproachOverlay(overlay)
+                    || (parent.navigationAppearance && routeOverlayIDs.contains(ObjectIdentifier(overlay))) {
                     let dotted = NavigationDottedRouteRenderer(polyline: line)
                     dotted.shouldRasterize = true
                     renderer = dotted
@@ -603,6 +635,11 @@ struct IndoorMapKitView: UIViewRepresentable {
             return renderer
         }
 
+        private func isEntranceApproachOverlay(_ overlay: any MKOverlay) -> Bool {
+            guard let entranceApproachOverlay else { return false }
+            return overlay === entranceApproachOverlay
+        }
+
         func style(_ renderer: MKOverlayPathRenderer, overlay: any MKOverlay) {
             if turnArrowOverlayIDs.contains(ObjectIdentifier(overlay)) {
                 renderer.strokeColor = parent.navigationAppearance ? .white : .systemYellow
@@ -612,79 +649,79 @@ struct IndoorMapKitView: UIViewRepresentable {
                 renderer.lineJoin = .round
                 return
             }
-            if routeOverlayIDs.contains(ObjectIdentifier(overlay)) {
-                renderer.strokeColor = parent.navigationAppearance ? BookNavigationPalette.uiAccent : .systemBlue
+            if routeOverlayIDs.contains(ObjectIdentifier(overlay)) || isEntranceApproachOverlay(overlay) {
+                let usesNavigationStyle = parent.navigationAppearance || isEntranceApproachOverlay(overlay)
+                renderer.strokeColor = usesNavigationStyle ? BookNavigationPalette.uiAccent : .systemBlue
                 renderer.fillColor = renderer.strokeColor?.withAlphaComponent(0.25)
-                renderer.lineWidth = overlay is MKPolyline ? (parent.navigationAppearance ? 7 : 5) : 2
+                renderer.lineWidth = overlay is MKPolyline ? (usesNavigationStyle ? 7 : 5) : 2
                 renderer.lineCap = .round
                 renderer.lineJoin = .round
-                if parent.navigationAppearance, overlay is MKPolyline {
+                if usesNavigationStyle, overlay is MKPolyline {
                     renderer.lineWidth = 5
                     renderer.lineDashPattern = [0, 9]
                 }
                 return
             }
-            let feature = overlayFeatures[ObjectIdentifier(overlay)]
+            (overlayStyles[ObjectIdentifier(overlay)] ?? baseStyle(for: nil)).apply(to: renderer)
+        }
+
+        private func baseStyle(for feature: IndoorMapElement?) -> IndoorOverlayStyle {
+            style(for: feature, isHighlighted: false)
+        }
+
+        private func style(for feature: IndoorMapElement) -> IndoorOverlayStyle {
+            style(for: feature, isHighlighted: highlightedIDs.contains(feature.id))
+        }
+
+        private func style(for feature: IndoorMapElement?, isHighlighted: Bool) -> IndoorOverlayStyle {
+            var style = IndoorOverlayStyle()
             if parent.navigationAppearance {
-                renderer.strokeColor = UIColor(white: 0.12, alpha: 1)
-                renderer.lineWidth = 0.5
+                style.strokeColor = UIColor(white: 0.12, alpha: 1)
+                style.lineWidth = 0.5
                 let shade: CGFloat = feature?.kind == .fixture ? 0.09 : (feature?.category == "walkway" ? 0.22 : 0.17)
-                renderer.fillColor = UIColor(white: shade, alpha: 1)
-                IndoorMapPalette.apply(to: renderer, feature: feature, floorOrdinal: parent.floor.ordinal)
-                if let feature, parent.highlightedFeatureIDs.contains(feature.id) {
-                    renderer.fillColor = BookNavigationPalette.uiAccent
-                    renderer.strokeColor = BookNavigationPalette.uiAccent
+                style.fillColor = UIColor(white: shade, alpha: 1)
+                IndoorMapPalette.apply(to: &style, feature: feature, floorOrdinal: parent.floor.ordinal)
+                if isHighlighted {
+                    style.fillColor = BookNavigationPalette.uiAccent
+                    style.strokeColor = BookNavigationPalette.uiAccent
                 }
-                return
+                return style
             }
             if parent.appearance.usesHomeStyle {
-                renderer.strokeColor = UIColor(white: 0.12, alpha: 1)
-                renderer.lineWidth = 0.8
+                style.strokeColor = UIColor(white: 0.12, alpha: 1)
+                style.lineWidth = 0.8
                 switch feature?.kind {
-                case .fixture: renderer.fillColor = UIColor(white: 0.09, alpha: 1)
-                case .unit: renderer.fillColor = UIColor(white: feature?.category == "walkway" ? 0.23 : 0.29, alpha: 1)
+                case .fixture: style.fillColor = UIColor(white: 0.09, alpha: 1)
+                case .unit: style.fillColor = UIColor(white: feature?.category == "walkway" ? 0.23 : 0.29, alpha: 1)
                 case .opening:
-                    renderer.fillColor = .clear
-                    renderer.strokeColor = UIColor(white: 0.35, alpha: 1)
-                default: renderer.fillColor = UIColor(white: 0.23, alpha: 1)
+                    style.fillColor = .clear
+                    style.strokeColor = UIColor(white: 0.35, alpha: 1)
+                default: style.fillColor = UIColor(white: 0.23, alpha: 1)
                 }
-                IndoorMapPalette.apply(to: renderer, feature: feature, floorOrdinal: parent.floor.ordinal)
-                if let feature, parent.highlightedFeatureIDs.contains(feature.id) {
-                    if parent.appearance == .bookDetail {
-                        renderer.fillColor = BookNavigationPalette.uiAccent
-                        renderer.strokeColor = BookNavigationPalette.uiAccent
-                    } else {
-                        renderer.fillColor = UIColor.systemOrange.withAlphaComponent(0.65)
-                        renderer.strokeColor = .systemOrange
-                    }
-                    renderer.lineWidth = 3
+                IndoorMapPalette.apply(to: &style, feature: feature, floorOrdinal: parent.floor.ordinal)
+                if isHighlighted {
+                    style.fillColor = BookNavigationPalette.uiAccent
+                    style.strokeColor = BookNavigationPalette.uiAccent
+                    style.lineWidth = 3
                 }
-                return
+                return style
             }
-            renderer.lineWidth = feature?.kind == .opening ? 2 : 0.8
-            renderer.strokeColor = .systemGray2
+            style.lineWidth = feature?.kind == .opening ? 2 : 0.8
+            style.strokeColor = .systemGray2
             switch feature?.kind {
-            case .fixture: renderer.fillColor = UIColor(red: 0.83, green: 0.73, blue: 0.57, alpha: 1)
+            case .fixture: style.fillColor = UIColor(red: 0.83, green: 0.73, blue: 0.57, alpha: 1)
             case .section:
-                renderer.fillColor = UIColor.systemGray5.withAlphaComponent(0.35)
+                style.fillColor = UIColor.systemGray5.withAlphaComponent(0.35)
             case .unit:
-                renderer.fillColor = feature?.category == "walkway" ? .systemGray6 : .white
-                if feature?.category == "stairs" { renderer.fillColor = UIColor.systemPurple.withAlphaComponent(0.12) }
-                if feature?.category == "elevator" { renderer.fillColor = UIColor.systemBlue.withAlphaComponent(0.15) }
+                style.fillColor = feature?.category == "walkway" ? .systemGray6 : .white
+                if feature?.category == "stairs" { style.fillColor = UIColor.systemPurple.withAlphaComponent(0.12) }
+                if feature?.category == "elevator" { style.fillColor = UIColor.systemBlue.withAlphaComponent(0.15) }
             case .opening:
-                renderer.strokeColor = .white
-            default: renderer.fillColor = UIColor.systemGray6.withAlphaComponent(0.95)
+                style.strokeColor = .white
+            default: style.fillColor = UIColor.systemGray6.withAlphaComponent(0.95)
             }
-            IndoorMapPalette.apply(to: renderer, feature: feature, floorOrdinal: parent.floor.ordinal)
-            if let feature, parent.highlightedFeatureIDs.contains(feature.id) {
-                renderer.fillColor = UIColor.systemOrange.withAlphaComponent(0.65)
-                renderer.strokeColor = .systemOrange
-                renderer.lineWidth = 3
-            } else if let feature, feature.id == selectedID {
-                renderer.fillColor = UIColor.systemTeal.withAlphaComponent(0.35)
-                renderer.strokeColor = .systemTeal
-                renderer.lineWidth = 2
-            }
+            IndoorMapPalette.apply(to: &style, feature: feature, floorOrdinal: parent.floor.ordinal)
+            return style
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: any MKAnnotation) -> MKAnnotationView? {
@@ -699,14 +736,15 @@ struct IndoorMapKitView: UIViewRepresentable {
             if let annotation = annotation as? HomeMapPointAnnotation {
                 return HomeMapAnnotationController.view(for: annotation, in: mapView)
             }
-            if let annotation = annotation as? PositionAnnotation,
-               parent.navigationAppearance || (parent.appearance.usesHomeStyle && annotation.position.source != .manual) {
+            if let annotation = annotation as? PositionAnnotation {
                 let reuseID = parent.navigationAppearance ? "navigation-position" : "home-user-position"
                 let view = mapView.dequeueReusableAnnotationView(withIdentifier: reuseID) as? MapUserLocationAnnotationView
                     ?? MapUserLocationAnnotationView(annotation: annotation, reuseIdentifier: reuseID)
                 view.annotation = annotation
                 view.accessibilityLabel = annotation.title
-                view.accessibilityValue = parent.navigationAppearance ? "경로 진행 방향" : nil
+                view.accessibilityValue = parent.visibleEntranceApproach != nil
+                    ? "도서관 밖 현재 위치, 점선을 따라 주출입구로 이동"
+                    : (parent.navigationAppearance ? "기기 방향" : nil)
                 view.accessibilityIdentifier = parent.navigationAppearance ? "book-navigation-position"
                     : "user-position"
                 configurePositionBearing(view, position: annotation.position, in: mapView)
@@ -730,32 +768,6 @@ struct IndoorMapKitView: UIViewRepresentable {
                 let destinationTitle = (annotation.title ?? nil) ?? "도서"
                 view.accessibilityLabel = isStart ? "출발 위치" : "목적지: \(destinationTitle)"
                 view.accessibilityIdentifier = isStart ? "book-navigation-start" : "book-navigation-destination"
-                return view
-            }
-            if let annotation = annotation as? MKPointAnnotation,
-               groupTransitionAnnotations.contains(where: { $0 === annotation }) {
-                let view = mapView.dequeueReusableAnnotationView(withIdentifier: "route-group-transition")
-                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "route-group-transition")
-                view.annotation = annotation
-                let size = MapAnnotationImage.size
-                view.image = UIGraphicsImageRenderer(size: size).image { _ in
-                    let circle = UIBezierPath(ovalIn: CGRect(origin: .zero, size: size).insetBy(dx: 2, dy: 2))
-                    UIColor.white.setFill()
-                    circle.fill()
-                    UIColor.systemOrange.setStroke()
-                    circle.lineWidth = 3
-                    circle.stroke()
-                }
-                view.centerOffset = .zero
-                view.zPriority = MapAnnotationPriority.route
-                view.selectedZPriority = MapAnnotationPriority.route
-                view.displayPriority = .required
-                view.collisionMode = .circle
-                view.clusteringIdentifier = nil
-                view.isEnabled = false
-                view.isAccessibilityElement = true
-                view.accessibilityLabel = annotation.title
-                view.accessibilityIdentifier = "route-group-transition-\(annotation.subtitle ?? "")"
                 return view
             }
             if let annotation = annotation as? IndoorShelfLabelAnnotation {
@@ -788,27 +800,11 @@ struct IndoorMapKitView: UIViewRepresentable {
                 view.accessibilityIdentifier = "route-transition-\(annotation.category.rawValue)"
                 return view
             }
-            if let annotation = annotation as? IndoorShelfAnnotation {
-                let view = mapView.dequeueReusableAnnotationView(withIdentifier: "virtual-shelf") as? MKMarkerAnnotationView
-                    ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: "virtual-shelf")
-                view.annotation = annotation
-                view.glyphImage = UIImage(systemName: "book.fill")
-                view.markerTintColor = annotation.destination.key == parent.selectedShelfKey ? .systemOrange : .systemIndigo
-                view.canShowCallout = true
-                view.titleVisibility = .visible
-                view.displayPriority = .required
-                view.zPriority = MapAnnotationPriority.marker
-                view.selectedZPriority = MapAnnotationPriority.marker
-                view.clusteringIdentifier = nil
-                view.accessibilityLabel = annotation.title
-                view.accessibilityValue = annotation.subtitle
-                view.accessibilityIdentifier = "shelf-\(annotation.destination.key.value)"
-                return view
-            }
             let view = mapView.dequeueReusableAnnotationView(withIdentifier: "indoor-marker") as? MKMarkerAnnotationView
                 ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: "indoor-marker")
             view.annotation = annotation
             view.canShowCallout = false
+            view.isEnabled = false
             view.titleVisibility = .hidden
             view.displayPriority = .defaultLow
             view.zPriority = MapAnnotationPriority.marker
@@ -817,13 +813,6 @@ struct IndoorMapKitView: UIViewRepresentable {
             if let annotation = annotation as? FeatureAnnotation {
                 view.glyphImage = UIImage(systemName: Self.symbol(for: annotation.feature.category))
                 view.markerTintColor = .systemTeal
-                view.accessibilityLabel = annotation.title
-            } else if let annotation = annotation as? PositionAnnotation {
-                view.glyphImage = UIImage(systemName: annotation.position.source == .replay ? "play.fill" : "mappin")
-                view.markerTintColor = annotation.position.source == .replay ? .systemOrange : .systemPurple
-                view.displayPriority = .required
-                view.zPriority = MapAnnotationPriority.user
-                view.selectedZPriority = MapAnnotationPriority.user
                 view.accessibilityLabel = annotation.title
             }
             return view
@@ -835,70 +824,8 @@ struct IndoorMapKitView: UIViewRepresentable {
                 parent.onSelectFavoriteMarker(annotation.marker)
                 return
             }
-            if let annotation = annotation as? IndoorShelfAnnotation {
-                parent.onSelectShelf(annotation.destination.key)
-                return
-            }
             guard let annotation = annotation as? FeatureAnnotation else { return }
-            if parent.isPlacingOrigin {
-                parent.onPlaceOrigin(IndoorMapCoordinate(latitude: annotation.coordinate.latitude, longitude: annotation.coordinate.longitude))
-            } else {
-                parent.onSelect(annotation.feature.id)
-            }
             mapView.deselectAnnotation(annotation, animated: false)
-        }
-
-        func mapView(_ mapView: MKMapView, didDeselect annotation: any MKAnnotation) {
-            if let annotation = annotation as? IndoorShelfAnnotation,
-               parent.selectedShelfKey == annotation.destination.key { parent.onSelectShelf(nil) }
-        }
-
-        @objc func tapped(_ gesture: UITapGestureRecognizer) {
-            guard let view = mapView else { return }
-            let location = gesture.location(in: view)
-            let value = view.convert(location, toCoordinateFrom: view)
-            let coordinate = IndoorMapCoordinate(latitude: value.latitude, longitude: value.longitude)
-            if parent.isPlacingOrigin {
-                parent.onPlaceOrigin(coordinate)
-            } else {
-                parent.onSelectShelf(nil)
-                let features = parent.map.features.filter { $0.floorID == parent.floor.id }
-                let amenities = features.compactMap { feature -> (IndoorMapElement, CGFloat)? in
-                    guard feature.kind == .amenity, case .point(let point) = feature.geometry else { return nil }
-                    let projected = view.convert(point.clCoordinate, toPointTo: view)
-                    let distance = hypot(projected.x - location.x, projected.y - location.y)
-                    return distance <= 22 ? (feature, distance) : nil
-                }
-                let selected = amenities.min { $0.1 < $1.1 }?.0
-                    ?? features.first { $0.kind == .fixture && $0.geometry.contains(coordinate) }
-                    ?? features.first { $0.kind == .unit && $0.geometry.contains(coordinate) }
-                parent.onSelect(selected?.id)
-            }
-        }
-
-        @objc func longPressed(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began, let view = mapView else { return }
-            let value = view.convert(gesture.location(in: view), toCoordinateFrom: view)
-            parent.onPlaceOrigin(IndoorMapCoordinate(latitude: value.latitude, longitude: value.longitude))
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            var view = touch.view
-            while let current = view {
-                if current is MKAnnotationView { return false }
-                view = current.superview
-            }
-            if let mapView {
-                let point = touch.location(in: mapView)
-                for annotation in mapView.annotations {
-                    guard let annotationView = mapView.view(for: annotation) else { continue }
-                    let bounds = annotationView.convert(annotationView.bounds, to: mapView).insetBy(dx: -6, dy: -6)
-                    if bounds.contains(point) { return false }
-                }
-            }
-            return true
         }
 
         private static func symbol(for category: String?) -> String {
@@ -984,10 +911,3 @@ private final class PositionAnnotation: NSObject, MKAnnotation {
     }
 }
 
-final class IndoorShelfAnnotation: NSObject, MKAnnotation {
-    let destination: ShelfDestination
-    var coordinate: CLLocationCoordinate2D { destination.arrivalCoordinate.clCoordinate }
-    var title: String? { destination.name }
-    var subtitle: String? { "테스트용 가상 서가" }
-    init(destination: ShelfDestination) { self.destination = destination }
-}

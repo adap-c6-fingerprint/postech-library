@@ -26,14 +26,6 @@ struct LibraryMapView: View {
 
     var body: some View {
         mapContent
-            .navigationDestination(
-                isPresented: Binding(
-                    get: { store.isRouteSettingsPresented },
-                    set: { store.send(.routeSettingsPresentationChanged($0)) }
-                )
-            ) {
-                IndoorRouteSettingsView(store: mapStore)
-            }
     }
 
     private var mapLayout: some View {
@@ -51,15 +43,12 @@ struct LibraryMapView: View {
                 }
                 .overlay(alignment: .topLeading) { homeHeader }
                 .background(.black)
-                .safeAreaInset(edge: .top, spacing: LibraryTabIntroText.topBarSpacing) {
-                    LibraryTabTopBar(
-                        title: "홈",
-                        onFavorites: { searchStore.send(.favoritesButtonTapped) },
-                        onCart: { searchStore.send(.cartButtonTapped) },
-                        onProfile: { searchStore.send(.profileButtonTapped) }
-                    )
-                }
-                .toolbar(.hidden, for: .navigationBar)
+                .libraryTabToolbar(
+                    title: "홈",
+                    onFavorites: { searchStore.send(.favoritesButtonTapped) },
+                    onCart: { searchStore.send(.cartButtonTapped) },
+                    onProfile: { searchStore.send(.profileButtonTapped) }
+                )
     }
 
     private var mapContent: some View {
@@ -68,15 +57,11 @@ struct LibraryMapView: View {
             .task {
                 searchStore.send(.task)
             }
-            .task(id: searchStore.favoriteBookKeys) {
-                mapStore.send(.homeAnnotations(.favoritesChanged(searchStore.favoriteBookKeys)))
-            }
-            .task { await mapStore.send(.homeAnnotations(.task)).finish() }
-            .onDisappear { mapStore.send(.homeAnnotations(.disappeared)) }
     }
 
     private var homeHeader: some View {
         LibraryTabIntroText(title: "오늘은 어떤 책을\n읽어볼까요?")
+            .padding(.top, LibraryTabIntroText.topBarSpacing)
             .frame(maxWidth: .infinity, minHeight: headerHeight, alignment: .topLeading)
             .allowsHitTesting(false)
             .accessibilityIdentifier("library-home-greeting")

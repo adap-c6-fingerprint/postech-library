@@ -15,6 +15,7 @@ struct BookRoutePreviewFeature {
     enum EntryMode: Equatable, Sendable { case preview, direct }
 
     nonisolated static let preparingTimeout: Duration = .seconds(20)
+    nonisolated static let locatingTimeout: Duration = .seconds(5)
 
     @ObservableState
     struct State: Equatable {
@@ -23,11 +24,14 @@ struct BookRoutePreviewFeature {
         var shelf: BookShelfMapFeature.State?
 
         @Shared(.indoorLocation) var location
-        let homeManualStart: IndoorPosition?
         var manualStart: IndoorPosition?
         var currentStart: IndoorPosition?
         var previewStart: IndoorPosition?
         var lastRequest: BookRoutePreviewRequest?
+        var startDecision: RouteStartDecision?
+        var hasLocatingTimedOut = false
+        var isLocatingTimerRunning = false
+        var hasRequestedHoldings = false
 
         var isStartRequested = false
         var startsAfterOriginSelected = false
@@ -36,41 +40,64 @@ struct BookRoutePreviewFeature {
         var isOriginPickerPresented = false
         var isRouteMapReady = false
         var preparingTimedOut = false
+        var isRetryingDirectNavigation = false
+        var retryingRouteError: RouteFailure?
         @Presents var navigation: BookNavigationFeature.State?
         var returnsToOriginAfterNavigation = false
 
         let analyticsID: UUID = { @Dependency(\.uuid) var uuid; return uuid() }()
         var analyticsOperation: String { analyticsID.uuidString + ":" + String(requestID) }
-        var analyticsIsTest = false
         var analyticsRequestIsTest = false
+        var viewedBookID: Book.ID?
+        var originBookHoldings: [BookHolding] = []
+        // 카드에 보이는 책. 칩이나 스와이프로 바뀐다
+        var viewedBook: Book? { orderedBooks.first { $0.id == viewedBookID } ?? orderedBooks.first }
         var previewPlan: RoutePlan?
         var isLoadingRoute = false
-        var routeError: String?
+        var routeError: RouteFailure?
         var requestID = 0
         var startsNavigationWhenLoaded = false
 
-        init(books: [Book] = [], entryMode: EntryMode = .preview, homeManualStart: IndoorPosition? = nil) {
+        init(books: [Book] = [], entryMode: EntryMode = .preview) {
             destination = BookRoutePreviewDestination(books: books)
             self.entryMode = entryMode
-            self.homeManualStart = homeManualStart
             shelf = Self.makeShelfState(for: destination)
         }
 
         static func makeShelfState(for destination: BookRoutePreviewDestination) -> BookShelfMapFeature.State? {
-            guard var state = BookShelfMapFeature.State(books: destination.books) else { return nil }
-            if destination.isTestMode {
-                for item in BookRoutePreviewSample.testItems {
-                    state.holdings[item.book.id] = .loaded([item.holding])
-                }
-            }
-            return state
+            BookShelfMapFeature.State(books: destination.books)
         }
 
         var isAuthorized: Bool { location.authorization.isAuthorized }
 
-        var needsStartLocationSetup: Bool { manualStart == nil && !isAuthorized }
+        var needsStartLocationSetup: Bool {
+            guard manualStart == nil else { return false }
+            switch startDecision {
+            case .needsOrigin: return true
+            case nil: return !isAuthorized
+            case .current, .entrance, .locating: return false
+            }
+        }
+
+        var startNotice: String? {
+            guard manualStart == nil else { return nil }
+            return startDecision?.notice
+        }
+
+        var isPreviewFromEntrance: Bool {
+            manualStart == nil && previewStart?.source == .manual
+        }
+
+        var entranceApproach: LibraryEntranceApproach? {
+            guard manualStart == nil,
+                  case let .entrance(entrance, .outside) = startDecision,
+                  let position = location.position, let map = shelf?.map.map else { return nil }
+            return .init(position: position, entrance: entrance, map: map)
+        }
 
         var routeRequest: BookRoutePreviewRequest { .init(state: shelf, start: previewStart) }
+
+        var hasUnavailableBooks: Bool { shelf?.hasUnavailableBooks == true }
 
         var readySession: RoutePlan? {
             guard let previewPlan, case let .ready(map, labels, start, stops) = routeRequest,
@@ -83,27 +110,48 @@ struct BookRoutePreviewFeature {
         var orderedBooks: [Book] { readySession?.stops.map(\.book) ?? destination.books }
 
         var hidesRouteErrorWhileResolvingOrigin: Bool {
+            if navigation != nil || returnsToOriginAfterNavigation { return true }
             if isPermissionAlertPresented || isOriginPickerPresented || isPreparingManualOrigin { return true }
             if manualStart != nil { return false }
-            return !isAuthorized
+            switch startDecision {
+            case .needsOrigin, .locating: return true
+            case .current, .entrance: return false
+            case nil: return !isAuthorized
+            }
         }
 
         var showsRouteFailure: Bool {
-            (routeError != nil || preparingTimedOut) && !hidesRouteErrorWhileResolvingOrigin
+            (routeError != nil || preparingTimedOut || isRetryingDirectNavigation) && !hidesRouteErrorWhileResolvingOrigin
+        }
+
+        var failureMessage: RouteFailure? {
+            isRetryingDirectNavigation ? retryingRouteError : routeError
+        }
+
+        var isShelfLoading: Bool {
+            guard let shelf else { return false }
+            return shelf.map.isLoading || shelf.map.isLoadingShelfLabels
+                || shelf.books.contains { shelf.holdings[$0.id] == .loading }
         }
 
         mutating func refreshCurrentStart(at now: Date) {
-            if let manualStart {
-                currentStart = manualStart
+            if let start = manualStart {
+                currentStart = start
+                startDecision = nil
                 return
             }
-            guard let position = homeManualStart ?? location.position,
-                  position.source == .manual || isAuthorized,
-                  position.isRecent(at: now) else {
+            guard let map = shelf?.map.map else {
                 currentStart = nil
+                startDecision = nil
                 return
             }
-            currentStart = position
+            var decision = RouteStartPolicy().decide(
+                position: location.position, isAuthorized: isAuthorized, map: map, now: now)
+            if decision == .locating, hasLocatingTimedOut {
+                decision = .needsOrigin(.noPosition)
+            }
+            startDecision = decision
+            currentStart = decision.startPosition
         }
     }
 
@@ -114,7 +162,10 @@ struct BookRoutePreviewFeature {
         case routeMapAvailabilityChanged(Bool)
 
         case startTapped
-        case departTapped
+        case backTapped
+        case bookTabTapped(Book.ID)
+        case bookCardSwiped(Book.ID, direction: String)
+        // 카드를 좌우로 넘김 (direction = left, right)
         case retryTapped
         case directRetryTapped
         case setOriginManuallyTapped
@@ -126,16 +177,13 @@ struct BookRoutePreviewFeature {
         case navigation(PresentationAction<BookNavigationFeature.Action>)
         case navigationCoverDismissed
         case preparingTimedOut(requestID: Int)
+        case locatingTimedOut
 
-        case testModeTapped
-        case testModeApplied
         case addToCartTapped
         case goHomeTapped
         case delegate(Delegate)
-        case analyticsTestModeChanged(Bool)
         case routeLoaded(requestID: Int, RoutePlan)
-        case routeFailed(requestID: Int, String)
-        case reset
+        case routeFailed(requestID: Int, RouteFailure)
         case disappeared
 
         @CasePathable
@@ -150,6 +198,7 @@ struct BookRoutePreviewFeature {
     @Dependency(\.date.now) private var now
     @Dependency(\.continuousClock) private var clock
     @Dependency(\.analyticsClient) private var analytics
+    @Dependency(\.bookLocationCacheClient) private var bookLocationCacheClient
     @Dependency(\.dismiss) private var dismiss
     @Dependency(\.openURL) private var openURL
 
@@ -157,23 +206,36 @@ struct BookRoutePreviewFeature {
         case route
         case location
         case preparingTimeout
+        case locatingTimeout
     }
 
     var body: some Reducer<State, Action> {
         Reduce { state, action in
             switch action {
             case .shelf:
-                return reconcile(&state)
+                state.refreshCurrentStart(at: now)
+                return .merge(reconcile(&state), resolveStartAuthorization(&state), syncLocatingTimeout(&state))
 
             case .task:
+                guard !state.returnsToOriginAfterNavigation else { return .none }
+                if state.destination.books.count == 1, let book = state.destination.books.first {
+                    state.originBookHoldings = bookLocationCacheClient.load([book.recordKey])[book.recordKey] ?? []
+                }
                 state.refreshCurrentStart(at: now)
                 return .merge(
                     observeLocation(),
                     reconcile(&state),
-                    resolveStartAuthorization(&state)
+                    resolveStartAuthorization(&state),
+                    syncLocatingTimeout(&state)
                 )
 
             case .locationUpdated:
+                state.refreshCurrentStart(at: now)
+                return .merge(reconcile(&state), resolveStartAuthorization(&state), syncLocatingTimeout(&state))
+
+            case .locatingTimedOut:
+                state.isLocatingTimerRunning = false
+                state.hasLocatingTimedOut = true
                 state.refreshCurrentStart(at: now)
                 return .merge(reconcile(&state), resolveStartAuthorization(&state))
 
@@ -183,41 +245,67 @@ struct BookRoutePreviewFeature {
                 return .none
 
             case .startTapped:
+                guard !state.hasUnavailableBooks else { return .none }
+                analytics.record(.button(.directGuidance, on: .routePreview, book: state.viewedBook))
                 state.isStartRequested = true
+                state.refreshCurrentStart(at: now)
                 guard !state.needsStartLocationSetup else { return resolveStartAuthorization(&state) }
                 return loadRoute(.init(state: state.shelf, start: state.currentStart), startsNavigation: true, state: &state)
 
-            case .departTapped:
-                return loadRoute(.init(state: state.shelf, start: state.currentStart), startsNavigation: true, state: &state)
+            case .directRetryTapped where state.showsRouteFailure:
+                state.isRetryingDirectNavigation = true
+                state.retryingRouteError = state.routeError
+                state.refreshCurrentStart(at: now)
+                let reloads = shelfReloads(state)
+                guard !reloads.isEmpty else { return retryRoute(startsNavigation: true, state: &state) }
+                return .merge(permissionRequest(state), restartPreparingTimeout(&state), .merge(reloads))
 
             case .retryTapped, .directRetryTapped:
-                let permission: Effect<Action> = state.currentStart == nil
-                    && state.location.authorization == .notDetermined
-                    ? .run { [locationClient] _ in await locationClient.requestPermission() } : .none
-                let request = BookRoutePreviewRequest(state: state.shelf, start: state.currentStart)
-                guard request == state.routeRequest else {
-                    state.previewStart = state.currentStart
-                    return .merge(permission, reconcile(&state))
-                }
-                let startsNavigation = action.is(\.directRetryTapped)
-                return .merge(permission, loadRoute(request, startsNavigation: startsNavigation, state: &state))
+                return retryRoute(startsNavigation: action.is(\.directRetryTapped), state: &state)
 
             case .setOriginManuallyTapped:
                 presentOriginPicker(&state)
                 return .none
 
+            case .backTapped:
+                analytics.record(.button(.back, on: .routePreview, book: state.viewedBook))
+                return .none
+
+            case let .bookTabTapped(id):
+                state.viewedBookID = id
+                analytics.record(.button(.bookChip, on: .routePreview, book: state.viewedBook))
+                // 상단 책 칩으로 책 변경 (바꾼 책 ID)
+                return .none
+
+            case let .bookCardSwiped(id, direction):
+                state.viewedBookID = id
+                var fields: [AnalyticsEvent.Field: AnalyticsEvent.Value] = [
+                    .screenName: .text(AnalyticsScreen.routePreview.rawValue),
+                    .scrollArea: .text("book_card"), .direction: .text(direction)
+                ]
+                if let book = state.viewedBook {
+                    fields.merge(AnalyticsEvent.bookFields(book)) { $1 }
+                }
+                // 넘긴 뒤 보이는 책 ID
+                analytics.record(.init(.scrollPerformed, fields))
+                return .none
+
             case .permissionAlertSettingsTapped:
+                analytics.record(.button(.locationAlertSettings, on: .routePreview))
                 state.isPermissionAlertPresented = false
                 guard let url = URL(string: UIApplication.openSettingsURLString) else { return .none }
                 return .run { [openURL] _ in await openURL(url) }
 
             case .permissionAlertCancelTapped:
+                analytics.record(.button(.locationAlertDeny, on: .routePreview))
                 state.isPermissionAlertPresented = false
                 state.isPreparingManualOrigin = true
                 if state.isRouteMapReady { presentOriginPicker(&state) }
                 return .none
 
             case let .originConfirmed(coordinate, floorOrdinal):
+                guard !state.hasUnavailableBooks else { return .none }
+                analytics.record(.button(.originConfirm, on: .routeOriginPicker, [.floor: .integer(floorOrdinal)]))
                 let position = IndoorPosition(
                     coordinate: coordinate, floorOrdinal: floorOrdinal, horizontalAccuracy: nil,
                     timestamp: now, source: .manual)
@@ -226,9 +314,10 @@ struct BookRoutePreviewFeature {
                 state.isOriginPickerPresented = false
                 state.previewStart = position
                 state.refreshCurrentStart(at: now)
-                return reconcile(&state)
+                return .merge(reconcile(&state), syncLocatingTimeout(&state))
 
             case .originPickerCancelled:
+                analytics.record(.button(.originCancel, on: .routeOriginPicker))
                 state.isOriginPickerPresented = false
                 return .run { _ in await dismiss() }
 
@@ -237,38 +326,37 @@ struct BookRoutePreviewFeature {
                 state.isPreparingManualOrigin = false
                 return .none
 
+            case .navigation(.presented(.setOriginManuallyTapped)):
+                state.navigation = nil
+                state.isPreparingManualOrigin = true
+                return .none
+
             case .navigation(.presented):
                 guard state.navigation?.exitReason != nil else { return .none }
                 state.navigation = nil
                 state.returnsToOriginAfterNavigation = true
-                return .none
+                state.routeError = nil
+                state.preparingTimedOut = false
+                return .merge(.cancel(id: CancelID.preparingTimeout), .cancel(id: CancelID.locatingTimeout),
+                              .cancel(id: CancelID.route), .cancel(id: CancelID.location))
 
             case .navigation(.dismiss):
                 return .none
 
             case .navigationCoverDismissed:
+                if state.isPreparingManualOrigin {
+                    if state.isRouteMapReady { presentOriginPicker(&state) }
+                    return .none
+                }
                 guard state.returnsToOriginAfterNavigation else { return .none }
-                state.returnsToOriginAfterNavigation = false
                 return .run { _ in await dismiss() }
 
             case let .preparingTimedOut(requestID):
-                guard requestID == state.requestID else { return .none }
+                guard requestID == state.requestID, state.navigation == nil,
+                      !state.returnsToOriginAfterNavigation, state.previewPlan == nil else { return .none }
                 state.preparingTimedOut = true
+                endDirectRetry(&state)
                 return .none
-
-            case .testModeTapped:
-                state.previewStart = state.currentStart
-                return .concatenate(
-                    .send(.shelf(.map(.disappeared))),
-                    .send(.reset),
-                    .send(.analyticsTestModeChanged(true)),
-                    .send(.testModeApplied)
-                )
-
-            case .testModeApplied:
-                state.destination.useTestMode()
-                state.shelf = State.makeShelfState(for: state.destination)
-                return reconcile(&state)
 
             case .addToCartTapped:
                 @Shared(.bookCart) var cartItems
@@ -284,18 +372,20 @@ struct BookRoutePreviewFeature {
             case .delegate:
                 return .none
 
-            case let .analyticsTestModeChanged(value):
-                state.analyticsIsTest = value
-                return .none
-
             case let .routeLoaded(requestID, routePlan):
                 guard state.isLoadingRoute,
                       state.requestID == requestID else {
                     return .none
                 }
+                guard !state.hasUnavailableBooks else {
+                    return loadRoute(.unavailableBooks, startsNavigation: false, state: &state)
+                }
 
                 state.isLoadingRoute = false
+                state.refreshCurrentStart(at: now)
                 state.previewPlan = routePlan
+                state.preparingTimedOut = false
+                endDirectRetry(&state)
                 analytics.record(.init(.routeCalculationCompleted, [
                     .operationID: .text(state.analyticsOperation), .navigationID: .text(routePlan.id.uuidString),
                     .distanceM: .decimal(routePlan.route.distanceMeters), .bookCount: .integer(routePlan.stops.count),
@@ -306,20 +396,23 @@ struct BookRoutePreviewFeature {
                     state.startsNavigationWhenLoaded = false
                     guard routePlan.start.isRecent(at: now) else {
                         state.previewPlan = nil
-                        state.routeError = IndoorRoutingError.invalidPosition.localizedDescription
-                        return resolveStartAuthorization(&state)
+                        state.routeError = .routing(.invalidPosition)
+                        return .merge(reconcile(&state), resolveStartAuthorization(&state), syncLocatingTimeout(&state))
                     }
                     guard state.currentStart != nil else {
-                        return loadRoute(.failed(IndoorRoutingError.invalidPosition.localizedDescription),
+                        return loadRoute(.failed(.routing(.invalidPosition)),
                                          startsNavigation: true, state: &state)
                     }
                     if state.navigation == nil, !state.returnsToOriginAfterNavigation {
-                        var navigation = BookNavigationFeature.State(routePlan: routePlan)
-                        navigation.analyticsIsTest = state.destination.isTestMode
+                        var navigation = BookNavigationFeature.State(
+                            routePlan: routePlan, usesManualOrigin: state.manualStart != nil,
+                            startsAtEntrance: state.entranceApproach != nil)
+                        if let notice = state.startNotice { navigation.startNotice = notice }
                         state.navigation = navigation
                     }
                 }
-                return .merge(reconcile(&state), resolveStartAuthorization(&state))
+                return .concatenate(.cancel(id: CancelID.preparingTimeout),
+                                    .merge(reconcile(&state), resolveStartAuthorization(&state)))
 
             case let .routeFailed(requestID, message):
                 guard state.isLoadingRoute,
@@ -329,6 +422,7 @@ struct BookRoutePreviewFeature {
 
                 state.isLoadingRoute = false
                 state.routeError = message
+                endDirectRetry(&state)
                 analytics.record(.init(.routeCalculationFailed, [
                     .operationID: .text(state.analyticsOperation), .errorCode: .text("calculation_failed"),
                     .isTest: .flag(state.analyticsRequestIsTest)
@@ -336,25 +430,18 @@ struct BookRoutePreviewFeature {
                 state.startsNavigationWhenLoaded = false
                 return .merge(reconcile(&state), resolveStartAuthorization(&state))
 
-            case .reset:
-                recordCancellation(state)
-                state.requestID += 1
-                state.previewPlan = nil
-                state.isLoadingRoute = false
-                state.routeError = nil
-                state.startsNavigationWhenLoaded = false
-                state.lastRequest = nil
-                return .merge(.cancel(id: CancelID.route), restartPreparingTimeout(&state))
-
             case .disappeared:
                 recordCancellation(state)
                 state.requestID += 1
                 state.isLoadingRoute = false
                 state.startsNavigationWhenLoaded = false
+                state.isLocatingTimerRunning = false
+                endDirectRetry(&state)
                 return .merge(
                     .cancel(id: CancelID.route),
                     .cancel(id: CancelID.location),
-                    .cancel(id: CancelID.preparingTimeout)
+                    .cancel(id: CancelID.preparingTimeout),
+                    .cancel(id: CancelID.locatingTimeout)
                 )
             }
         }
@@ -373,41 +460,121 @@ struct BookRoutePreviewFeature {
     }
 
     private func reconcile(_ state: inout State) -> Effect<Action> {
+        guard state.navigation == nil, !state.returnsToOriginAfterNavigation else { return .none }
+        if state.hasUnavailableBooks {
+            guard state.lastRequest != .unavailableBooks else { return .none }
+            state.lastRequest = .unavailableBooks
+            return loadRoute(.unavailableBooks, startsNavigation: false, state: &state)
+        }
+        guard !state.isPreparingManualOrigin, !state.isOriginPickerPresented else { return .none }
+        let holdings = requestHoldingsIfReady(&state)
+        if state.isPreviewFromEntrance,
+           case let .current(position) = state.startDecision {
+            state.previewStart = position
+        }
+        if case let .entrance(position, _) = state.startDecision,
+           state.previewStart?.coordinate != position.coordinate || state.previewStart?.floorOrdinal != position.floorOrdinal {
+            state.previewStart = position
+        }
+        if state.currentStart == nil { state.previewStart = nil }
         if state.previewPlan == nil, !state.isLoadingRoute,
-           state.previewStart == nil || state.previewStart?.floorOrdinal == nil {
+           state.previewStart == nil || state.previewStart?.floorOrdinal == nil
+                || state.previewStart?.isRecent(at: now) == false {
             state.previewStart = state.currentStart
         }
         let request = state.routeRequest
-        guard request != state.lastRequest else { return .none }
+        guard request != state.lastRequest else { return holdings }
         state.lastRequest = request
+        let route: Effect<Action>
         switch state.entryMode {
         case .direct:
-            return loadRoute(.init(state: state.shelf, start: state.currentStart), startsNavigation: true, state: &state)
+            route = loadRoute(.init(state: state.shelf, start: state.currentStart), startsNavigation: true, state: &state)
         case .preview where state.startsAfterOriginSelected:
-            state.startsAfterOriginSelected = false
-            return loadRoute(request, startsNavigation: true, state: &state)
+            if case .ready = request { state.startsAfterOriginSelected = false }
+            route = loadRoute(request, startsNavigation: true, state: &state)
         case .preview:
-            return loadRoute(request, startsNavigation: false, state: &state)
+            route = loadRoute(request, startsNavigation: false, state: &state)
         }
+        return .merge(holdings, route)
+    }
+
+    private func requestHoldingsIfReady(_ state: inout State) -> Effect<Action> {
+        guard let map = state.shelf?.map.map, state.shelf?.map.loadError == nil,
+              !state.hasRequestedHoldings else { return .none }
+        if state.entryMode == .direct {
+            guard let start = state.currentStart, start.isRecent(at: now),
+                  map.floors.contains(where: { $0.ordinal == start.floorOrdinal }) else { return .none }
+        }
+        state.hasRequestedHoldings = true
+        return .send(.shelf(.loadMissingHoldings))
     }
 
     private func resolveStartAuthorization(_ state: inout State) -> Effect<Action> {
-        guard state.entryMode == .direct || state.isStartRequested,
-              state.manualStart == nil, !state.isOriginPickerPresented, !state.isPermissionAlertPresented,
+        guard !state.hasUnavailableBooks,
+              state.entryMode == .direct || state.isStartRequested,
+              state.manualStart == nil,
+              !state.isOriginPickerPresented, !state.isPermissionAlertPresented,
               !state.isPreparingManualOrigin, state.navigation == nil,
-              !state.isAuthorized else { return .none }
-        state.isPermissionAlertPresented = true
+              !state.returnsToOriginAfterNavigation else { return .none }
+        switch state.startDecision {
+        case .needsOrigin(.notAuthorized):
+            state.isPermissionAlertPresented = true
+        case .needsOrigin:
+            state.isPreparingManualOrigin = true
+            if state.isRouteMapReady { presentOriginPicker(&state) }
+        case nil where !state.isAuthorized:
+            state.isPermissionAlertPresented = true
+        case nil, .current, .entrance, .locating:
+            break
+        }
+        if state.isPermissionAlertPresented || state.isPreparingManualOrigin { endDirectRetry(&state) }
         return .none
     }
 
     private func presentOriginPicker(_ state: inout State) {
+        endDirectRetry(&state)
         state.isPreparingManualOrigin = false
         state.isOriginPickerPresented = true
+    }
+
+    private func retryRoute(startsNavigation: Bool, state: inout State) -> Effect<Action> {
+        state.refreshCurrentStart(at: now)
+        let permission = permissionRequest(state)
+        let request = BookRoutePreviewRequest(state: state.shelf, start: state.currentStart)
+        guard request == state.routeRequest else {
+            state.previewStart = state.currentStart
+            return .merge(permission, reconcile(&state))
+        }
+        return .merge(permission, loadRoute(request, startsNavigation: startsNavigation, state: &state))
+    }
+
+    private func permissionRequest(_ state: State) -> Effect<Action> {
+        guard state.currentStart == nil, state.location.authorization == .notDetermined else { return .none }
+        return .run { [locationClient] _ in await locationClient.requestPermission() }
+    }
+
+    private func shelfReloads(_ state: State) -> [Effect<Action>] {
+        guard let shelf = state.shelf else { return [] }
+        var reloads: [Effect<Action>] = []
+        if shelf.map.map == nil || shelf.map.loadError != nil || shelf.map.shelfLabelError != nil {
+            reloads.append(.send(.shelf(.map(.retryTapped))))
+        }
+        for book in shelf.books {
+            guard case .failed = shelf.holdings[book.id] else { continue }
+            reloads.append(.send(.shelf(.retryHoldingsTapped(book.id))))
+        }
+        return reloads
+    }
+
+    private func endDirectRetry(_ state: inout State) {
+        state.isRetryingDirectNavigation = false
+        state.retryingRouteError = nil
     }
 
     private func loadRoute(
         _ request: BookRoutePreviewRequest, startsNavigation: Bool, state: inout State
     ) -> Effect<Action> {
+        guard state.navigation == nil, !state.returnsToOriginAfterNavigation else { return .none }
         recordCancellation(state)
         state.requestID += 1
         state.previewPlan = nil
@@ -417,6 +584,21 @@ struct BookRoutePreviewFeature {
         let timeout = restartPreparingTimeout(&state)
 
         switch request {
+        case .unavailableBooks:
+            state.startsNavigationWhenLoaded = false
+            state.isStartRequested = false
+            state.startsAfterOriginSelected = false
+            state.isPermissionAlertPresented = false
+            state.isPreparingManualOrigin = false
+            state.isOriginPickerPresented = false
+            state.isLocatingTimerRunning = false
+            endDirectRetry(&state)
+            return .merge(
+                .cancel(id: CancelID.route),
+                .cancel(id: CancelID.preparingTimeout),
+                .cancel(id: CancelID.locatingTimeout)
+            )
+
         case .waiting:
             state.startsNavigationWhenLoaded = false
             return .merge(.cancel(id: CancelID.route), timeout)
@@ -424,20 +606,29 @@ struct BookRoutePreviewFeature {
         case .failed(let message):
             state.routeError = message
             state.startsNavigationWhenLoaded = false
+            if !state.isShelfLoading { endDirectRetry(&state) }
             return .merge(.cancel(id: CancelID.route), timeout, resolveStartAuthorization(&state))
 
         case let .ready(map, labels, start, stops):
             guard start.isRecent(at: now) else {
-                state.routeError = IndoorRoutingError.invalidPosition.localizedDescription
+                state.routeError = .routing(.invalidPosition)
                 state.startsNavigationWhenLoaded = false
+                endDirectRetry(&state)
                 return .merge(.cancel(id: CancelID.route), timeout, resolveStartAuthorization(&state))
             }
             state.isLoadingRoute = true
-            state.analyticsRequestIsTest = state.analyticsIsTest || start.source == .replay
+            state.analyticsRequestIsTest = start.source == .replay
             analytics.record(.init(.guidanceRequested, [
                 .operationID: .text(state.analyticsOperation), .bookCount: .integer(stops.count),
                 .isTest: .flag(state.analyticsRequestIsTest)
             ]))
+            for (index, stop) in stops.enumerated() {
+                analytics.record(.init(.routeBookIncluded, AnalyticsEvent.bookFields(stop.book).merging([
+                    .operationID: .text(state.analyticsOperation), .stopIndex: .integer(index),
+                    .isTest: .flag(state.analyticsRequestIsTest)
+                ]) { $1 }))
+            }
+            // 요청에 포함된 책마다 한 줄 (guidance_requested와 같은 operation_id)
             analytics.record(.init(.routeCalculationStarted, [
                 .operationID: .text(state.analyticsOperation),
                 .isTest: .flag(state.analyticsRequestIsTest)
@@ -454,12 +645,28 @@ struct BookRoutePreviewFeature {
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
-                    await send(.routeFailed(requestID: requestID, error.localizedDescription))
+                    await send(.routeFailed(requestID: requestID, RouteFailure(error: error)))
                 }
             }
             .cancellable(id: CancelID.route, cancelInFlight: true)
             return .merge(calculation, timeout)
         }
+    }
+
+    private func syncLocatingTimeout(_ state: inout State) -> Effect<Action> {
+        guard !state.hasUnavailableBooks, state.startDecision == .locating, state.navigation == nil,
+              !state.returnsToOriginAfterNavigation else {
+            guard state.isLocatingTimerRunning else { return .none }
+            state.isLocatingTimerRunning = false
+            return .cancel(id: CancelID.locatingTimeout)
+        }
+        guard !state.isLocatingTimerRunning else { return .none }
+        state.isLocatingTimerRunning = true
+        return .run { [clock] send in
+            try await clock.sleep(for: Self.locatingTimeout)
+            await send(.locatingTimedOut)
+        }
+        .cancellable(id: CancelID.locatingTimeout, cancelInFlight: true)
     }
 
     private func restartPreparingTimeout(_ state: inout State) -> Effect<Action> {

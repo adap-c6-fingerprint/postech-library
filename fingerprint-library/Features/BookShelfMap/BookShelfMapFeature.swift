@@ -13,6 +13,10 @@ struct BookShelfMapFeature {
         var resolutions: [Book.ID: [ShelfResolution]] = [:]
         var details: IdentifiedArrayOf<BookDetailFeature.State>
 
+        var hasUnavailableBooks: Bool {
+            books.contains { holdings[$0.id]?.isUnavailableForGuidance == true }
+        }
+
         init(book: Book) {
             books = [book]
             details = [BookDetailFeature.State(book: book)]
@@ -37,17 +41,16 @@ struct BookShelfMapFeature {
             var seen = Set<String>()
             return books.flatMap { shelves(for: $0.id) }.filter { seen.insert($0.id).inserted }
         }
-
-        var highlightedFeatureIDs: Set<IndoorMapElement.ID> { Set(shelves.map(\.mapElementID)) }
     }
 
     enum Action {
         case task
+        case prepareMap
+        case loadMissingHoldings
         case retryHoldingsTapped(Book.ID)
         case holdingsLoaded(Book.ID, requestID: Int, [BookHolding])
         case holdingsFailed(Book.ID, requestID: Int, String)
         case resolveLocations
-        case focusShelfTapped
         case bookShelfTapped(Book.ID)
         case candidateTapped(Book.ID, fixtureNumber: String)
         case map(IndoorMapFeature.Action)
@@ -72,7 +75,13 @@ struct BookShelfMapFeature {
         Reduce { state, action in
             switch action {
             case .task:
-                var effects: [Effect<Action>] = [.send(.map(.retryTapped))]
+                return .merge(.send(.prepareMap), .send(.loadMissingHoldings))
+
+            case .prepareMap:
+                return .send(.map(.retryTapped))
+
+            case .loadMissingHoldings:
+                var effects: [Effect<Action>] = []
                 for book in state.books where state.holdings[book.id] == nil {
                     effects.append(loadHoldings(book.id, state: &state))
                 }
@@ -122,10 +131,6 @@ struct BookShelfMapFeature {
                 state.map.requestCamera(.features([shelf.mapElementID]))
                 return .none
 
-            case .focusShelfTapped:
-                focus(state.shelves, state: &state)
-                return .none
-
             case .map(.mapLoaded):
                 return .send(.resolveLocations)
 
@@ -148,6 +153,9 @@ struct BookShelfMapFeature {
                 return .none
 
             case let .guidanceRequested(book):
+                guard state.books.contains(where: { $0.id == book.id }),
+                      case let .loaded(holdings) = state.holdings[book.id],
+                      !BookHoldingsState.loaded(holdings).isUnavailableForGuidance else { return .none }
                 return .send(.delegate(.startGuidance([book])))
 
             case .delegate:
