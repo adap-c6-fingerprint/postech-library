@@ -45,7 +45,7 @@
 
 | 서가까지 길 안내 | 책등과 청구기호 확인 | 추천 도서와 소장 정보 |
 | :---: | :---: | :---: |
-| <img width="240" alt="4층 337번 서가까지의 경로를 점선으로 표시한 실내 지도" src="https://is1-ssl.mzstatic.com/image/thumb/PurpleSource221/v4/6b/8c/0e/6b8c0e3a-5907-e3c1-a5af-47ab963bfacb/3_Nav.png/600x1334bb-60.jpg"> | <img width="240" alt="서가 앞에서 대조할 책등 이미지와 청구기호 스티커" src="https://is1-ssl.mzstatic.com/image/thumb/PurpleSource211/v4/51/40/c9/5140c9d6-b8be-0ba7-a04b-cadec8ccd547/4_Spine.png/600x1334bb-60.jpg"> | <img width="240" alt="추천 도서 목록과 선택한 책의 서가 위치를 보여 주는 상세 화면" src="https://is1-ssl.mzstatic.com/image/thumb/PurpleSource211/v4/ce/c9/8d/cec98d6f-6165-b8eb-0f1b-2d487654a2ca/5_Info.png/600x1334bb-60.jpg"> |
+| <img width="240" alt="IMG_3005" src="https://github.com/user-attachments/assets/f418fc23-e2df-4fae-bc5f-f021b93bb6dc" /> | <img width="240" alt="IMG_3004" src="https://github.com/user-attachments/assets/aeb1225d-bbd6-47b7-b626-07ba3cfc2084" /> | <img width="240" alt="IMG_3003" src="https://github.com/user-attachments/assets/c84ca5e6-ecb7-4a9b-8b65-74950e5d4c9d" /> |
 
 ## 🍎 팀 FingerPrint
 
